@@ -1,7 +1,7 @@
 import json
 import sqlite3
-from typing import Dict, List, Optional, Tuple
-from schemas import QuizItem, StudyMaterial
+from typing import Dict, List, Optional, Set, Tuple
+from schemas import ConceptCard, QuizItem, StudyMaterial
 
 DB_PATH = "study_helper.db"
 
@@ -51,10 +51,29 @@ def init_db() -> None:
                 solved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (question_id) REFERENCES questions(id)
             );
+
+            CREATE TABLE IF NOT EXISTS saved_questions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                preset_name TEXT NOT NULL DEFAULT '중요',
+                question_id INTEGER NOT NULL,
+                saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(preset_name, question_id),
+                FOREIGN KEY (question_id) REFERENCES questions(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS weak_concepts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                concept_title TEXT NOT NULL,
+                source_type TEXT DEFAULT '오답/중요 기반',
+                summary_explanation TEXT NOT NULL,
+                key_points_json TEXT NOT NULL,
+                common_mistake TEXT DEFAULT '',
+                related_sources TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
 
-        # 기존 DB 파일 호환 마이그레이션
         migrations = [
             "ALTER TABLE quiz_sets ADD COLUMN difficulty TEXT DEFAULT '기본'",
             "ALTER TABLE quiz_sets ADD COLUMN context_text TEXT DEFAULT ''",
@@ -121,6 +140,8 @@ def save_study_material(
                     "model_answer": q.model_answer,
                     "explanation": q.explanation,
                     "source_page": q.source_page,
+                    "pdf_name": pdf_name,
+                    "context_text": context_text,
                 }
             )
         return set_id, saved_questions
@@ -147,6 +168,14 @@ def update_question(question_id: int, new_quiz: QuizItem) -> dict:
             ),
         )
         conn.execute("DELETE FROM wrong_notes WHERE question_id = ?", (question_id,))
+        row = conn.execute(
+            """
+            SELECT s.pdf_name, COALESCE(s.context_text, '') AS context_text
+            FROM questions q JOIN quiz_sets s ON q.set_id = s.id
+            WHERE q.id = ?
+            """,
+            (question_id,),
+        ).fetchone()
 
     return {
         "id": question_id,
@@ -157,6 +186,8 @@ def update_question(question_id: int, new_quiz: QuizItem) -> dict:
         "model_answer": new_quiz.model_answer,
         "explanation": new_quiz.explanation,
         "source_page": new_quiz.source_page,
+        "pdf_name": row["pdf_name"] if row else "",
+        "context_text": row["context_text"] if row else "",
     }
 
 
@@ -295,6 +326,8 @@ def load_quiz_set(set_id: int) -> Optional[dict]:
                 "model_answer": r["model_answer"] or "",
                 "explanation": r["explanation"],
                 "source_page": r["source_page"],
+                "pdf_name": set_row["pdf_name"],
+                "context_text": set_row["context_text"] or "",
             }
         )
 
@@ -305,6 +338,13 @@ def load_quiz_set(set_id: int) -> Optional[dict]:
 
 def delete_quiz_set(set_id: int) -> None:
     with get_conn() as conn:
+        conn.execute(
+            """
+            DELETE FROM saved_questions
+            WHERE question_id IN (SELECT id FROM questions WHERE set_id = ?)
+            """,
+            (set_id,),
+        )
         conn.execute(
             """
             DELETE FROM wrong_notes
@@ -345,3 +385,157 @@ def get_wrong_notes() -> List[dict]:
 def resolve_wrong_note(note_id: int) -> None:
     with get_conn() as conn:
         conn.execute("UPDATE wrong_notes SET is_resolved = 1 WHERE id = ?", (note_id,))
+
+
+# ================= 중요 표시 문제 토글·조회 =================
+
+def toggle_star_question(question_id: int) -> bool:
+    """중요 표시 토글: 등록되면 True, 해제되면 False 반환"""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        exists = cur.execute(
+            "SELECT 1 FROM saved_questions WHERE question_id = ?",
+            (question_id,),
+        ).fetchone()
+        if exists:
+            cur.execute("DELETE FROM saved_questions WHERE question_id = ?", (question_id,))
+            return False
+        cur.execute(
+            "INSERT INTO saved_questions (preset_name, question_id) VALUES ('중요', ?)",
+            (question_id,),
+        )
+        return True
+
+
+def get_starred_question_ids() -> Set[int]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT DISTINCT question_id FROM saved_questions").fetchall()
+    return {int(r["question_id"]) for r in rows}
+
+
+def get_starred_questions() -> List[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT MAX(sq.id) AS saved_id,
+                   q.id, COALESCE(q.question_type, 'mcq') AS question_type,
+                   q.question, q.options_json, q.answer_index,
+                   COALESCE(q.model_answer, '') AS model_answer,
+                   q.explanation, q.source_page,
+                   s.pdf_name, s.page_range, COALESCE(s.difficulty, '기본') AS difficulty,
+                   COALESCE(s.context_text, '') AS context_text
+            FROM saved_questions sq
+            JOIN questions q ON sq.question_id = q.id
+            JOIN quiz_sets s ON q.set_id = s.id
+            GROUP BY q.id
+            ORDER BY saved_id DESC
+            """
+        ).fetchall()
+
+    result = []
+    for r in rows:
+        item = dict(r)
+        item["options"] = json.loads(item["options_json"])
+        result.append(item)
+    return result
+
+
+# ================= 부족한 개념 카드 저장·조회·삭제 =================
+
+def get_target_questions_for_concepts(
+    include_wrong: bool = True, include_starred: bool = True
+) -> List[dict]:
+    merged: Dict[int, dict] = {}
+
+    with get_conn() as conn:
+        if include_wrong:
+            w_rows = conn.execute(
+                """
+                SELECT q.id, q.question, q.explanation, COALESCE(q.model_answer, '') AS model_answer,
+                       q.source_page, s.pdf_name, COALESCE(s.context_text, '') AS context_text,
+                       MAX(COALESCE(w.wrong_count, 1)) AS wrong_count
+                FROM wrong_notes w
+                JOIN questions q ON w.question_id = q.id
+                JOIN quiz_sets s ON q.set_id = s.id
+                WHERE w.is_resolved = 0
+                GROUP BY q.id
+                ORDER BY wrong_count DESC
+                """
+            ).fetchall()
+            for r in w_rows:
+                item = dict(r)
+                item["is_starred"] = False
+                merged[item["id"]] = item
+
+        if include_starred:
+            s_rows = conn.execute(
+                """
+                SELECT DISTINCT q.id, q.question, q.explanation, COALESCE(q.model_answer, '') AS model_answer,
+                       q.source_page, s.pdf_name, COALESCE(s.context_text, '') AS context_text
+                FROM saved_questions sq
+                JOIN questions q ON sq.question_id = q.id
+                JOIN quiz_sets s ON q.set_id = s.id
+                """
+            ).fetchall()
+            for r in s_rows:
+                qid = r["id"]
+                if qid not in merged:
+                    item = dict(r)
+                    item["wrong_count"] = 0
+                    item["is_starred"] = True
+                    merged[qid] = item
+                else:
+                    merged[qid]["is_starred"] = True
+
+    items = list(merged.values())
+    items.sort(
+        key=lambda x: (x["wrong_count"] > 0 and x["is_starred"], x["wrong_count"], x["is_starred"]),
+        reverse=True,
+    )
+    return items
+
+
+def save_weak_concepts(concepts: List[ConceptCard], replace_existing: bool = False) -> int:
+    with get_conn() as conn:
+        cur = conn.cursor()
+        if replace_existing:
+            cur.execute("DELETE FROM weak_concepts")
+
+        inserted = 0
+        for c in concepts:
+            cur.execute(
+                """
+                INSERT INTO weak_concepts (
+                    concept_title, source_type, summary_explanation,
+                    key_points_json, common_mistake, related_sources
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    c.concept_title,
+                    c.source_type,
+                    c.summary_explanation,
+                    json.dumps(c.key_points, ensure_ascii=False),
+                    c.common_mistake,
+                    c.related_sources,
+                ),
+            )
+            inserted += 1
+        return inserted
+
+
+def get_all_weak_concepts() -> List[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM weak_concepts ORDER BY id DESC").fetchall()
+
+    result = []
+    for r in rows:
+        item = dict(r)
+        item["key_points"] = json.loads(item["key_points_json"])
+        result.append(item)
+    return result
+
+
+def delete_weak_concept(concept_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM weak_concepts WHERE id = ?", (concept_id,))

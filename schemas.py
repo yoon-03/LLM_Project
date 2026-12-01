@@ -1,4 +1,4 @@
-from typing import List, Literal, Optional
+from typing import List, Literal
 from pydantic import BaseModel, Field
 
 
@@ -31,24 +31,7 @@ class QuizItem(BaseModel):
 
 class StudyMaterial(BaseModel):
     summary: str = Field(description="선택한 범위의 핵심 내용 요약 (마크다운 불릿 형식)")
-    quizzes: List[QuizItem] = Field(description="생성된 문항 리스트")
-    generation_note: str = Field(
-        default="",
-        description="요청된 문항 수보다 적게 출제된 경우 그 사유 안내",
-    )
-
-
-class QuestionReviewResult(BaseModel):
-    is_flawed: bool = Field(
-        description="객관적으로 명백한 출제 오류(교재와 사실 불일치, 명백한 복수 정답, 채점 기준 오류, 범위 이탈)가 있을 때만 True"
-    )
-    audit_comment: str = Field(
-        description="교재 본문을 근거로 기존 문항의 타당성 또는 오류 여부를 객관적으로 설명하는 검토 의견"
-    )
-    replacement_quiz: Optional[QuizItem] = Field(
-        default=None,
-        description="is_flawed가 True일 때만 기존 문항과 동일한 question_type으로 생성하는 대체 1문항. 정상 문항이면 null",
-    )
+    quizzes: List[QuizItem] = Field(description="요청된 개수를 정확히 충족하는 생성된 문항 리스트")
 
 
 class EssayGradeItem(BaseModel):
@@ -60,3 +43,28 @@ class EssayGradeItem(BaseModel):
 
 class EssayBatchGradeResult(BaseModel):
     results: List[EssayGradeItem]
+
+
+class ConceptCard(BaseModel):
+    concept_title: str = Field(description="핵심 개념의 명확한 제목")
+    source_type: str = Field(
+        description="개념 추출 근거 구분: '자주 틀린 개념', '중요 표시 개념', 또는 '자주 틀림 + 중요 표시'"
+    )
+    summary_explanation: str = Field(
+        description="교재 원문과 문제 해설을 종합하여 이해하기 쉽게 정리한 핵심 개념 설명 (3~5문장)"
+    )
+    key_points: List[str] = Field(
+        description="시험 대비를 위해 반드시 기억해야 할 핵심 포인트 2~4개"
+    )
+    common_mistake: str = Field(
+        description="오답 분석을 바탕으로 헷갈리기 쉬운 함정이나 주의할 점"
+    )
+    related_sources: str = Field(
+        description="관련 교재 파일명 및 페이지 정보 (예: 운영체제_3장.pdf 12p, 15p)"
+    )
+
+
+class WeakConceptsReport(BaseModel):
+    concepts: List[ConceptCard] = Field(
+        description="중복 없이 개념 단위로 묶어 정리한 취약/중요 개념 카드 리스트"
+    )
