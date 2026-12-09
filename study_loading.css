@@ -1,0 +1,9 @@
+/* Lucian UX/UI Prompt #079 | MIT License (c) 2026 Seokwoooo | https://lucianlabs.dev/uxui-prompt/#079 */
+.u079.study-skeleton { --ux-surface-3:var(--ux-surface-2); width:100%; padding:12px 0; }
+.u079 .u079-s { position:relative; border-radius:6px; margin-bottom:12px; overflow:hidden; }
+.u079 .u079-sk { position:absolute; inset:0; border-radius:inherit; animation:u079-shine 1.6s linear infinite; transition:opacity .45s var(--ux-ease); background:linear-gradient(100deg,transparent 28%,color-mix(in srgb,var(--ux-surface-3),var(--ux-ink) 7%) 45%,transparent 62%) var(--sx,0) 0/var(--sw,700px) 100% no-repeat,var(--ux-surface-2); }
+@keyframes u079-shine { from {background-position:calc(var(--sx,0px) - 700px) 0,0 0} to {background-position:calc(var(--sx,0px) + 700px) 0,0 0} }
+.u079 .u079-acts { display:flex; flex-wrap:wrap; gap:8px; margin:28px 0 12px; }
+.u079 .u079-panel { border:1px solid var(--ux-line); border-radius:12px; padding:24px; }
+.u079.page-skeleton { width:min(100%,52rem); margin:2.5rem auto; }
+@media(prefers-reduced-motion:reduce) { .u079 .u079-sk { animation:none; } }

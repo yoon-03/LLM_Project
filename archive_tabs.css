@@ -1,0 +1,8 @@
+/* Lucian UX/UI Prompt #039 | MIT License (c) 2026 Seokwoooo | https://lucianlabs.dev/uxui-prompt/#039 */
+.u039{--ux-spring:cubic-bezier(.34,1.45,.64,1);--ux-ease:cubic-bezier(.2,.8,.2,1);width:340px;max-width:100%;font-family:inherit;color:inherit}
+.u039-tabs{position:relative;display:flex;padding:5px;border-radius:999px;background:var(--ux-surface);box-shadow:0 0 0 1px var(--ux-line)}
+.u039-pill{position:absolute;left:0;top:5px;bottom:5px;width:var(--w,155px);border-radius:999px;background:var(--ux-accent,#5145a8);transform:translateX(var(--x,5px));transition:transform .5s var(--ux-spring),width .5s var(--ux-spring)}
+.u039-tab{position:relative;flex:1;height:42px;border:0;padding:0;border-radius:999px;background:none;font-family:inherit;font-size:14px;font-weight:600;color:inherit;white-space:nowrap;transition:color .35s var(--ux-ease);cursor:pointer}
+.u039-tab[aria-selected="true"]{color:#fff}
+.u039-tab:focus-visible{outline:2px solid var(--ux-accent,#5145a8);outline-offset:2px}
+@media(prefers-reduced-motion:reduce){.u039-pill,.u039-tab{transition:none}}

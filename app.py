@@ -1,41 +1,73 @@
 import math
 import re
+from sqlite3 import Error as DatabaseError
 from datetime import datetime
+from html import escape
+from pathlib import Path
 from typing import Dict, List
 import streamlit as st
+from study_loading import skeleton_html
+from study_delete import delete_confirmation
+from study_generation import create_generation, get_generation, ensure_generation
+
+st.set_page_config(page_title="AI 학습 도우미", layout="wide", initial_sidebar_state="auto")
+st.html(Path(__file__).with_name("study_workspace.css"))
+st.html(Path(__file__).with_name("study_loading.css"))
+
+from openai import APIError, RateLimitError
 from ai_engine import (
-    extract_weak_concepts,
-    generate_replacement_only,
+    answer_study_question,
     generate_study_material,
     grade_essay_answers,
 )
 from database import (
-    delete_quiz_set,
-    delete_weak_concept,
-    get_all_quiz_sets,
-    get_all_weak_concepts,
     get_starred_question_ids,
-    get_starred_questions,
-    get_target_questions_for_concepts,
+    get_study_chat,
+    get_study_documents,
+    get_room_document_metadata,
+    get_room_summary,
+    get_recent_rooms,
+    get_room_id,
+    delete_study_room,
+    save_question_progress,
+    clear_question_progress,
     get_wrong_notes,
     grade_and_record,
+    record_unknown_question,
     init_db,
     load_quiz_set,
-    resolve_wrong_note,
     save_study_material,
-    save_weak_concepts,
+    save_study_chat_turn,
     toggle_star_question,
-    update_question,
 )
-from pdf_handler import check_document_status, extract_pages, render_page_image
+from pdf_handler import check_document_status
+from study_documents import StudyDocument, prepare_study_pages
+from schemas import PageContent
+from study_profile import render_profile
+from study_views import render_attachment, render_results
+from study_motion import show_flowing_reply, thinking_dots
+from study_wrong_notes import render_wrong_notes
+from study_archive import render_archive
+from study_concepts import render_concepts
+from study_quotes import render_summary, request_quote
+from study_room import pages_for_document, practice_material
 
-st.set_page_config(page_title="AI 학습 도우미", layout="wide")
 init_db()
+page_view = st.container()
 
 defaults = {
     "current_set_id": None,
     "current_title": "",
     "current_file_name": "",
+    "current_attachments": [],
+    "attachment_documents": {},
+    "review_index": 0,
+    "new_quiz_open": False,
+    "wrong_index": 0,
+    "quiz_notice": "",
+    "pending_quote": "",
+    "requested_tab": None,
+    "generation_document": None,
     "file_bytes": None,
     "file_password": "",
     "page_text_map": {},
@@ -43,7 +75,12 @@ defaults = {
     "summary": "",
     "questions": [],
     "grade_result": None,
+    "quiz_index": 0,
+    "quiz_direction": "next",
+    "quiz_answers": {},
     "toast_msg": "",
+    "upload_revision": 0,
+    "queued_generation": None,
 }
 for key, val in defaults.items():
     if key not in st.session_state:
@@ -53,6 +90,8 @@ if st.session_state.toast_msg:
     st.toast(st.session_state.toast_msg, icon="✅")
     st.success(st.session_state.toast_msg)
     st.session_state.toast_msg = ""
+
+
 
 TYPE_BADGE = {
     "mcq": "객관식",
@@ -92,10 +131,78 @@ def parse_context_to_map(context_text: str) -> dict:
 
 
 def clear_question_widget_states(questions: list) -> None:
+    st.session_state.quiz_index = 0
+    st.session_state.quiz_direction = "next"
+    st.session_state.quiz_answers = {}
+    st.session_state.quiz_notice = ""
     for q in questions:
         qid = q["id"]
         st.session_state.pop(f"q_radio_{qid}", None)
         st.session_state.pop(f"q_essay_{qid}", None)
+
+
+def move_to_quiz_question(index: int) -> None:
+    previous = st.session_state.quiz_index
+    st.session_state.quiz_direction = "previous" if index < previous else "next"
+    st.session_state.quiz_index = index
+
+
+def advance_quiz_question(next_index: int) -> None:
+    question = st.session_state.questions[st.session_state.quiz_index]
+    qid = question["id"]
+    if question.get("question_type") == "essay":
+        value = st.session_state.get(f"q_essay_{qid}", "").strip()
+        if value:
+            st.session_state.quiz_answers[qid] = value
+    if qid not in st.session_state.quiz_answers:
+        st.session_state.quiz_notice = "답안을 선택하거나 ‘모르겠음’을 눌러 주세요."
+        return
+    st.session_state.quiz_notice = ""
+    move_to_quiz_question(next_index)
+
+
+def skip_quiz_question(question_id: int, next_index: int) -> None:
+    try:
+        record_unknown_question(question_id)
+    except DatabaseError:
+        st.session_state.quiz_notice = "오답노트에 저장하지 못했어요. 다시 눌러 주세요."
+        return
+    st.session_state.quiz_answers[question_id] = None
+    if f"q_radio_{question_id}" in st.session_state:
+        st.session_state[f"q_radio_{question_id}"] = None
+    if f"q_essay_{question_id}" in st.session_state:
+        st.session_state[f"q_essay_{question_id}"] = ""
+    st.session_state.quiz_notice = ""
+    move_to_quiz_question(next_index)
+
+
+def keep_quiz_answer(question_id: int, widget_key: str) -> None:
+    value = st.session_state[widget_key]
+    answers = st.session_state.quiz_answers
+    if isinstance(value, str):
+        value = value.strip()
+    if value is None or value == "":
+        answers.pop(question_id, None)
+        clear_question_progress(question_id)
+    else:
+        save_question_progress(question_id, value)
+        answers[question_id] = value
+        st.session_state.quiz_notice = ""
+
+
+def quiz_progress(index: int, total: int, answered: int, unknown: int = 0) -> str:
+    return f"""
+        <div class="u042-quiz-progress">
+          <div class="u042-quiz-status">
+            <strong>문항 <span>{index + 1}</span> / {total}</strong>
+            <small>답변 {answered - unknown}개 / 모르겠음 {unknown}개</small>
+          </div>
+          <div class="u042-quiz-track" role="progressbar" aria-label="답변한 문항"
+               aria-valuemin="0" aria-valuemax="{total}" aria-valuenow="{answered}">
+            <span style="--answered:{answered / total:.4f}"></span>
+          </div>
+        </div>
+    """
 
 
 def build_export_markdown(title: str, questions: List[dict], include_answers: bool) -> str:
@@ -114,7 +221,7 @@ def build_export_markdown(title: str, questions: List[dict], include_answers: bo
         qtype = q.get("question_type", "mcq")
         badge = TYPE_BADGE.get(qtype, "객관식")
         src_info = (
-            f" ({q.get('pdf_name', '')} · {q['source_page']}p)"
+            f" ({q.get('pdf_name', '')} | {q['source_page']}p)"
             if q.get("pdf_name")
             else f" ({q['source_page']}p)"
         )
@@ -151,688 +258,676 @@ def build_export_markdown(title: str, questions: List[dict], include_answers: bo
     return "\n".join(lines)
 
 
-st.title("📚 AI 학습 도우미")
+def open_study_set(set_id: int) -> None:
+    loaded = load_quiz_set(set_id)
+    if loaded:
+        st.query_params.pop("generation", None)
+        st.query_params["room"] = str(set_id)
+        clear_question_widget_states(st.session_state.questions)
+        clear_question_widget_states(loaded["questions"])
 
-# --- 사이드바: 문서 업로드 및 출제 설정 ---
+        st.session_state.upload_revision += 1
+        st.session_state.file_password = ""
+        st.session_state.current_set_id = loaded["id"]
+        st.session_state.current_file_name = loaded["pdf_name"]
+        st.session_state.file_bytes = None
+        st.session_state.current_title = (
+            f"{loaded['pdf_name']} ({loaded['page_range']} | {loaded.get('difficulty', '기본')})"
+        )
+        st.session_state.context_text = loaded.get("context_text", "")
+        st.session_state.page_text_map = parse_context_to_map(
+            loaded.get("context_text", "")
+        )
+        st.session_state.current_attachments = list(dict.fromkeys(
+            page.splitlines()[0].removeprefix("자료 출처: ").rsplit(" / ", 1)[0]
+            for page in st.session_state.page_text_map.values()
+            if loaded["page_range"].startswith("자료 ") and page.startswith("자료 출처: ")
+        )) or [loaded["pdf_name"]]
+        st.session_state.attachment_documents = {}
+        document_names = [item["name"] for item in get_room_document_metadata(set_id)]
+        if document_names:
+            st.session_state.current_attachments = document_names
+        st.session_state.review_index = 0
+        st.session_state.new_quiz_open = False
+        st.session_state.pending_quote = ""
+        st.session_state.summary = get_room_summary(set_id) or loaded["summary"]
+        st.session_state.questions = loaded["questions"]
+        st.session_state.grade_result = None
+        st.session_state.toast_msg = ""
+        st.rerun(scope="app")
+
+
+def start_saved_practice(items: list[dict]) -> None:
+    material, page_map, context = practice_material(items, st.session_state.summary)
+    set_id, saved = save_study_material(
+        st.session_state.current_file_name, "중요 문제", "기본", context, material,
+        documents=st.session_state.attachment_documents.values(),
+        room_id=st.session_state.current_set_id)
+    st.session_state.pending_round_id = set_id
+    st.session_state.new_quiz_open = False
+    st.rerun()
+
+
+def request_document_generation(name):
+    st.session_state.generation_document = name
+    st.session_state.new_quiz_open = True
+    st.session_state.requested_tab = "문제 풀기"
+    st.rerun()
+
+
+def start_new_study() -> None:
+    st.query_params.pop("generation", None)
+    st.query_params.pop("room", None)
+    clear_question_widget_states(st.session_state.questions)
+    upload_revision = st.session_state.upload_revision + 1
+    st.session_state.update(defaults)
+    st.session_state.upload_revision = upload_revision
+
+
+if st.session_state.get("completed_generation_set_id"):
+    completed_set_id = st.session_state.pop("completed_generation_set_id")
+    st.session_state.requested_tab = "질문하기"
+    open_study_set(completed_set_id)
+
+if st.session_state.get("pending_round_id"):
+    round_id = st.session_state.pop("pending_round_id")
+    st.session_state.requested_tab = "문제 풀기"
+    open_study_set(round_id)
+
+if not st.session_state.current_title and st.query_params.get("room", "").isdigit():
+    open_study_set(int(st.query_params["room"]))
+
+
+@st.dialog("채팅 삭제", dismissible=False)
+def confirm_delete_chat(set_id: int, title: str) -> None:
+    attempt_key = f"delete_attempt_{set_id}"
+    error_key = f"delete_error_{set_id}"
+    with st.container(key="delete_modal"):
+        action = delete_confirmation(set_id, title, st.session_state.get(attempt_key, 0))
+    if st.session_state.get(error_key):
+        st.error("채팅을 삭제하지 못했어요. 다시 시도해 주세요.")
+    if action == "cancel":
+        st.rerun()
+    if action == "delete":
+        try:
+            current = st.session_state.current_set_id
+            deleting_current = current is not None and get_room_id(current) == get_room_id(set_id)
+            delete_study_room(set_id)
+        except DatabaseError:
+            st.session_state[error_key] = True
+            st.session_state[attempt_key] = st.session_state.get(attempt_key, 0) + 1
+            st.rerun(scope="fragment")
+        st.session_state.pop(error_key, None)
+        if deleting_current:
+            start_new_study()
+        st.rerun()
+
+
 with st.sidebar:
-    st.header("1. 새 학습 세트 생성")
-    uploaded_file = st.file_uploader("강의자료 업로드 (PDF, HWPX)", type=["pdf", "hwpx"])
-
-    if uploaded_file:
-        file_bytes = uploaded_file.getvalue()
-        if (
-            st.session_state.file_bytes != file_bytes
-            or st.session_state.current_file_name != uploaded_file.name
-        ):
-            st.session_state.file_bytes = file_bytes
-            st.session_state.current_file_name = uploaded_file.name
-            st.session_state.file_password = ""
-
-        status = check_document_status(
-            file_bytes, uploaded_file.name, st.session_state.file_password
+    with st.container(key="sidebar_toolbar"):
+        render_profile()
+        st.button(
+            "새 채팅", icon=":material/edit_square:", key="new_chat",
+            width="stretch", on_click=start_new_study,
         )
-        unit = status.get("unit_label", "페이지")
+    st.caption("최근")
+    recent_sets = get_recent_rooms()
+    for study_set in recent_sets:
+        set_id = study_set["id"]
+        active = set_id == st.session_state.current_set_id
+        title = study_set["pdf_name"]
+        if title.lower().endswith((".pdf", ".hwpx")):
+            title = title.rsplit(".", 1)[0]
+        title = re.sub(r"([\\`*_{}\[\]<>])", r"\\\1", title.replace("\n", " ").replace("\r", " "))
+        with st.container(key=f"history_{'active' if active else 'idle'}_{set_id}"):
+            with st.container(horizontal=True, gap=None, vertical_alignment="center"):
+                with st.container(width="stretch"):
+                    if st.button(title, key=f"recent_{set_id}", width="stretch"):
+                        open_study_set(set_id)
+                with st.container(key=f"chat_delete_{set_id}", width="content"):
+                    if st.button("", icon=":material/delete:", key=f"delete_chat_{set_id}",
+                                 help="채팅 삭제"):
+                        confirm_delete_chat(set_id, study_set["pdf_name"])
+    if not recent_sets:
+        st.caption("학습방이 생기면 여기에 표시됩니다.")
 
-        if status.get("error"):
-            st.error(f"문서를 읽을 수 없습니다: {status['error']}")
+
+def dismiss_new_quiz():
+    st.session_state.new_quiz_open = False
+    st.session_state.generation_document = None
+
+
+@st.dialog("새 문제 생성", width="small", on_dismiss=dismiss_new_quiz)
+def new_quiz_dialog():
+    current = st.session_state.current_title.rsplit("|", 1)[-1].strip(" )")
+    levels = ["입문", "기본", "응용", "심화", "고급"]
+    current = current if current in levels else "기본"
+    document_name = st.session_state.generation_document
+    if document_name:
+        st.caption(document_name)
+    with st.form("new_quiz_settings", border=False):
+        level = st.radio("난이도", ["더 쉽게", "비슷하게", "더 어렵게"], index=1, horizontal=True, key="new_quiz_level")
+        count = st.slider("생성할 문항 수", 5, 20, key="new_quiz_count")
+        submitted = st.form_submit_button("문제 생성", type="primary", width="stretch", key="submit_new_quiz")
+    if submitted:
+        shift = {"비슷하게": 0, "더 어렵게": 1, "더 쉽게": -1}[level]
+        difficulty = levels[max(0, min(len(levels)-1, levels.index(current) + shift))]
+        counts = allocate_counts_from_pct(count, {
+            kind: sum(q.get("question_type", "mcq") == kind for q in st.session_state.questions)
+            for kind in ("mcq", "ox", "essay")})
+        try:
+            with st.spinner("새 문제를 준비하고 있어요…"):
+                pages = (pages_for_document(st.session_state.current_set_id, document_name)
+                         if document_name else [PageContent(page_num=n, text=text)
+                                               for n, text in st.session_state.page_text_map.items()])
+                if not pages:
+                    contexts = dict.fromkeys(q.get("context_text", "") for q in st.session_state.questions)
+                    for context in contexts:
+                        for number, text in parse_context_to_map(context).items():
+                            pages.append(PageContent(page_num=len(pages) + 1,
+                                                     text=f"원본 위치 {number}페이지\n{text}"))
+                generation_context = "\n\n".join(f"--- [{p.page_num}페이지] ---\n{p.text}" for p in pages)
+                material = generate_study_material(pages, counts, difficulty)
+                set_id, saved = save_study_material(
+                    st.session_state.current_file_name, "전체", difficulty,
+                    generation_context, material,
+                    documents=st.session_state.attachment_documents.values(),
+                    room_id=st.session_state.current_set_id)
+        except (APIError, DatabaseError, ValueError):
+            st.error("새 문제를 준비하지 못했어요. 다시 시도해 주세요.")
         else:
-            if status["needs_password"]:
-                st.warning("🔒 암호로 보호된 PDF입니다. 비밀번호를 입력해주세요.")
-                pwd_input = st.text_input("PDF 비밀번호", type="password", key="pdf_pwd_input")
-                if pwd_input:
-                    status = check_document_status(file_bytes, uploaded_file.name, pwd_input)
-                    if not status["needs_password"]:
-                        st.session_state.file_password = pwd_input
-                        st.success("비밀번호 확인 완료!")
-                    else:
-                        st.error("비밀번호가 올바르지 않습니다.")
+            st.session_state.new_quiz_open = False
+            st.session_state.generation_document = None
+            st.session_state.pending_round_id = set_id
+            st.rerun()
 
-            if not status["needs_password"]:
-                total_pages = status["page_count"]
-                if status["file_type"] == "hwpx":
-                    st.caption(f"HWPX 문서 · 총 {total_pages}파트 (약 1,500자 단위 분할)")
-                else:
-                    st.caption(f"PDF 문서 · 총 {total_pages}페이지")
 
-                # st.form으로 묶어 슬라이더/페이지 조절 시 불필요한 전체 리렌더링 차단
-                with st.form("quiz_config_form"):
-                    col1, col2 = st.columns(2)
-                    start_p = col1.number_input(
-                        f"시작 {unit}", min_value=1, max_value=total_pages, value=1
-                    )
-                    end_p = col2.number_input(
-                        f"끝 {unit}",
-                        min_value=1,
-                        max_value=total_pages,
-                        value=min(5, total_pages),
-                    )
+is_new_study = not st.session_state.current_title
 
-                    max_q = st.slider("생성 문항 수", min_value=1, max_value=20, value=5)
 
-                    st.markdown("**유형별 출제 비율 (%)** *(자동 비율 보정)*")
-                    pct_mcq = st.slider("객관식 (%)", min_value=0, max_value=100, step=5, value=60)
-                    pct_ox = st.slider("OX 퀴즈 (%)", min_value=0, max_value=100, step=5, value=20)
-                    pct_essay = st.slider("서술형 (%)", min_value=0, max_value=100, step=5, value=20)
+def show_study_request(file_names: list[str], documents=None, job_id=None) -> None:
+    with st.container(key="study_request"), st.chat_message("user"):
+        st.markdown("**학습 시작**")
+        for index, name in enumerate(sorted(file_names)):
+            render_attachment(name, index, st.session_state.page_text_map,
+                              documents if documents is not None else st.session_state.attachment_documents,
+                              job_id=job_id)
 
-                    difficulty = st.selectbox("난이도", ["기본", "응용", "심화"])
-                    submitted = st.form_submit_button(
-                        "✨ 요약 및 문제 생성", type="primary", use_container_width=True
-                    )
 
-                if submitted:
-                    if int(start_p) > int(end_p):
-                        st.warning(f"시작 {unit}({start_p})가 끝 {unit}({end_p})보다 클 수 없습니다.")
-                    else:
-                        type_counts = allocate_counts_from_pct(
-                            int(max_q),
-                            {"mcq": int(pct_mcq), "ox": int(pct_ox), "essay": int(pct_essay)},
-                        )
-                        page_span = int(end_p) - int(start_p) + 1
-                        spinner_msg = (
-                            f"{page_span}{unit} 장문 병렬 분석 및 출제 중..."
-                            if page_span > 10
-                            else "문서 분석 및 AI 문제 출제 중..."
-                        )
-                        with st.spinner(spinner_msg):
-                            try:
-                                pages = extract_pages(
-                                    file_bytes,
-                                    uploaded_file.name,
-                                    int(start_p),
-                                    int(end_p),
-                                    password=st.session_state.file_password,
-                                )
-                            except PermissionError as e:
-                                st.error(str(e))
-                                pages = []
 
-                            if not pages:
-                                st.error("선택한 범위에서 추출할 수 있는 텍스트가 없습니다.")
-                            else:
-                                context_text = "\n\n".join(
-                                    f"--- [{p.page_num}페이지] ---\n{p.text}" for p in pages
-                                )
-                                material = generate_study_material(pages, type_counts, difficulty)
-                                unit_suffix = "파트" if status["file_type"] == "hwpx" else "p"
-                                page_range_str = f"{start_p}~{end_p}{unit_suffix}"
-                                set_id, saved_qs = save_study_material(
-                                    uploaded_file.name,
-                                    page_range_str,
-                                    difficulty,
-                                    context_text,
-                                    material,
-                                )
+STUDY_TABS = ["핵심 요약", "질문하기", "문제 풀기", "오답노트", "문제 보관함", "부족한 개념"]
 
-                                clear_question_widget_states(st.session_state.questions)
-                                st.session_state.current_set_id = set_id
-                                st.session_state.current_title = (
-                                    f"{uploaded_file.name} ({page_range_str} · {difficulty})"
-                                )
-                                st.session_state.page_text_map = {p.page_num: p.text for p in pages}
-                                st.session_state.context_text = context_text
-                                st.session_state.summary = material.summary
-                                st.session_state.questions = saved_qs
-                                st.session_state.grade_result = None
-                                st.session_state.toast_msg = (
-                                    f"총 {len(saved_qs)}문항(객관식 {type_counts['mcq']}·OX {type_counts['ox']}·서술형 {type_counts['essay']}) 생성 완료!"
-                                )
-                                st.rerun()
 
-if st.session_state.current_title:
-    st.caption(f"현재 학습 중인 세트: **{st.session_state.current_title}**")
+def show_room_header(title: str, details: str) -> None:
+    with st.container(key="study_room_header"):
+        st.title(title)
+        st.caption(details)
 
-starred_ids = get_starred_question_ids()
 
-# --- 메인 탭 구성 (5개 핵심 탭) ---
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
-    [
-        "📘 핵심 요약",
-        "✍️ 문제 풀기",
-        "📒 오답노트",
-        "🗂️ 문제 보관함",
-        "🧠 부족한 개념",
-    ]
-)
+def generation_stage_html(title: str, detail: str) -> str:
+    return f"""
+        <div class="generation-stage u453">
+          <details open>
+            <summary class="u453-h">
+              <span class="u453-ic" aria-hidden="true"></span>
+              <span class="u453-a" role="status" aria-live="polite">{escape(title)}</span>
+              <span class="u453-cv" aria-hidden="true"></span>
+            </summary>
+            <p class="u453-ls">{escape(detail)}</p>
+          </details>
+          {skeleton_html()}
+        </div>
+    """
 
-# ================= TAB 1: 핵심 요약 =================
-with tab1:
-    if st.session_state.summary:
-        st.markdown(st.session_state.summary)
+
+@st.fragment(run_every="3s")
+def show_generation_progress(job_id):
+    job = get_generation(job_id, metadata_only=True)
+    if job is None:
+        st.error("생성 요청을 찾지 못했어요. 새 채팅에서 다시 시작해 주세요.")
+        return
+    if job["status"] == "complete":
+        st.session_state.completed_generation_set_id = job["set_id"]
+        st.rerun(scope="app")
+    if job["status"] == "failed":
+        st.error(job["error"])
+        st.caption("첨부 자료는 저장되어 있어요. 다시 생성하면 같은 자료로 재시도합니다.")
+        if st.button("다시 생성"):
+            from study_generation import retry_generation
+            retry_generation(job_id)
+            st.rerun(scope="app")
     else:
-        st.info("왼쪽 사이드바에서 PDF 또는 HWPX 파일을 업로드해 생성하거나, [🗂️ 문제 보관함]에서 기존 학습 세트를 불러오세요.")
+        stage = {
+            "queued": ("학습을 준비하고 있어요", "첨부 자료를 안전하게 저장했어요."),
+            "reading": ("첨부 자료를 읽고 있어요", "파일에서 본문을 추출하고 있어요."),
+            "generating": ("핵심을 정리하고 문제를 만들고 있어요", "자료 분량에 따라 시간이 걸릴 수 있어요. 새로고침해도 작업은 계속됩니다."),
+            "saving": ("학습 세트를 저장하고 있어요", "요약과 문제를 저장하고 있어요."),
+        }.get(job["status"], ("학습 준비 중", "잠시 기다려 주세요."))
+        st.html(generation_stage_html(*stage))
 
-# ================= TAB 2: 문제 풀기 =================
-with tab2:
-    questions = st.session_state.questions
-    if not questions:
-        st.info("생성되거나 불러온 문제가 없습니다.")
-    else:
-        user_answers = {}
-        valid_pages = sorted(st.session_state.page_text_map.keys())
-        is_current_hwpx = st.session_state.current_file_name.lower().endswith(".hwpx")
-        loc_unit = "파트" if is_current_hwpx else "페이지"
 
-        for idx, q in enumerate(questions):
-            qid = q["id"]
-            qtype = q.get("question_type", "mcq")
-            badge = TYPE_BADGE.get(qtype, "객관식")
-            q_context = q.get("context_text") or st.session_state.context_text
-            is_starred = qid in starred_ids
-
-            st.subheader(f"Q{idx + 1}. [{badge}] {q['question']}")
-
-            if qtype == "essay":
-                essay_val = st.text_area(
-                    "서술형 답안 작성",
-                    placeholder="교재 핵심 개념과 근거를 포함해 서술하세요.",
-                    key=f"q_essay_{qid}",
-                    height=110,
-                    label_visibility="collapsed",
-                )
-                if essay_val and essay_val.strip():
-                    user_answers[qid] = essay_val.strip()
-            elif qtype == "ox":
-                ox_opts = (
-                    q["options"] if len(q.get("options", [])) == 2 else ["O (맞다)", "X (틀리다)"]
-                )
-                choice = st.radio(
-                    "OX 선택",
-                    options=[0, 1],
-                    format_func=lambda i, opts=ox_opts: opts[i],
-                    index=None,
-                    key=f"q_radio_{qid}",
-                    horizontal=True,
-                    label_visibility="collapsed",
-                )
-                if choice is not None:
-                    user_answers[qid] = choice
-            else:
-                choice = st.radio(
-                    "정답 선택",
-                    options=range(len(q["options"])),
-                    format_func=lambda i, opts=q["options"]: f"{i + 1}. {opts[i]}",
-                    index=None,
-                    key=f"q_radio_{qid}",
-                    label_visibility="collapsed",
-                )
-                if choice is not None:
-                    user_answers[qid] = choice
-
-            # 문항 하단 컴팩트 액션 바: [⭐ 중요 표시] & [🔄 다른 문제로 교체]
-            act1, act2, _ = st.columns([1.4, 1.6, 4])
-            star_label = "🌟 중요 표시됨" if is_starred else "⭐ 중요 표시"
-            if act1.button(star_label, key=f"star_solve_{qid}", use_container_width=True):
-                now_starred = toggle_star_question(qid)
-                st.toast(
-                    "중요 문제집에 저장했습니다." if now_starred else "중요 표시를 해제했습니다.",
-                    icon="⭐",
-                )
-                st.rerun()
-
-            if act2.button("🔄 다른 문제로 교체", key=f"swap_{qid}", use_container_width=True):
-                if not q_context:
-                    st.error("원본 교재 텍스트 정보가 없어 교체할 수 없습니다.")
-                else:
-                    other_qs = [item["question"] for item in questions if item["id"] != qid]
-                    q_valid_pages = (
-                        sorted(parse_context_to_map(q_context).keys())
-                        if not valid_pages
-                        else valid_pages
-                    )
-                    with st.spinner("동일 유형의 새 문제를 출제 중입니다..."):
-                        new_quiz = generate_replacement_only(
-                            context_text=q_context,
-                            valid_pages=q_valid_pages,
-                            current_question=q,
-                            other_questions=other_qs,
-                        )
-                    updated = update_question(qid, new_quiz)
-                    st.session_state.questions[idx] = updated
-                    st.session_state.pop(f"q_radio_{qid}", None)
-                    st.session_state.pop(f"q_essay_{qid}", None)
-                    st.session_state.grade_result = None
-                    st.toast("새로운 문제로 교체되었습니다!", icon="🔄")
-                    st.rerun()
-
-            st.divider()
-
-        if st.button("채점하기", type="primary"):
-            if len(user_answers) < len(questions):
-                st.warning("모든 문항의 답을 입력/선택한 뒤 채점해주세요.")
-            else:
-                essay_subs = [
-                    {
-                        "id": q["id"],
-                        "question": q["question"],
-                        "model_answer": q.get("model_answer", ""),
-                        "explanation": q["explanation"],
-                        "context_text": q.get("context_text", ""),
-                        "user_text": user_answers[q["id"]],
-                    }
-                    for q in questions
-                    if q.get("question_type") == "essay"
-                ]
-                essay_grades = {}
-                if essay_subs:
-                    with st.spinner("AI가 서술형 답안을 채점 중입니다..."):
-                        essay_grades = grade_essay_answers(
-                            st.session_state.context_text, essay_subs
-                        )
-
-                st.session_state.grade_result = grade_and_record(
-                    st.session_state.current_set_id, questions, user_answers, essay_grades
-                )
-
-        if st.session_state.grade_result:
-            res = st.session_state.grade_result
-            st.success(f"채점 결과: {res['total']}문제 중 {res['correct']}문제 정답!")
-
-            for idx, d in enumerate(res["details"]):
-                qtype = d.get("question_type", "mcq")
-                status = "✅ 정답" if d["is_correct"] else "❌ 오답"
-
-                if qtype == "essay":
-                    st.markdown(
-                        f"**Q{idx + 1}. [서술형] {status}** (AI 채점 점수: **{d.get('essay_score', 0)}점** / 70점 이상 정답 인정)"
-                    )
-                    st.write(f"**내 답안:** {d.get('user_text_answer', '')}")
-                    st.write(f"**AI 첨삭 피드백:** {d.get('essay_feedback', '')}")
-                    st.write(f"**모범 답안:** {d.get('model_answer', '')}")
-                elif qtype == "ox":
-                    u_str = "O" if d["user_answer"] == 0 else "X"
-                    a_str = "O" if d["answer_index"] == 0 else "X"
-                    st.markdown(f"**Q{idx + 1}. [OX] {status}** (내 선택: {u_str} / 정답: {a_str})")
-                else:
-                    st.markdown(
-                        f"**Q{idx + 1}. [객관식] {status}** (내 선택: {d['user_answer'] + 1}번 / 정답: {d['answer_index'] + 1}번)"
-                    )
-
-                st.write(f"**해설 및 채점 기준:** {d['explanation']}")
-
-                q_page_map = (
-                    parse_context_to_map(d["context_text"])
-                    if d.get("context_text") and not st.session_state.page_text_map
-                    else st.session_state.page_text_map
-                )
-                with st.expander(f"📄 교재 근거 확인 ({d['source_page']}{loc_unit})"):
-                    if st.session_state.file_bytes:
-                        img = render_page_image(
-                            st.session_state.file_bytes,
-                            st.session_state.current_file_name,
-                            d["source_page"],
-                            password=st.session_state.file_password,
-                        )
-                        if img:
-                            st.image(img, width=500)
-                    st.text(q_page_map.get(d["source_page"], "원문 텍스트 없음"))
-
-# ================= TAB 3: 오답노트 =================
-with tab3:
-    notes = get_wrong_notes()
-    if not notes:
-        st.info("현재 복습할 오답이 없습니다.")
-    else:
-        st.caption(f"미해결 오답 {len(notes)}건")
-        for note in notes:
-            qid = note["question_id"]
-            qtype = note.get("question_type", "mcq")
-            badge = TYPE_BADGE.get(qtype, "객관식")
-            is_starred = qid in starred_ids
-
-            with st.container(border=True):
-                if qtype == "essay":
-                    prev_ans_label = (
-                        f"이전 작성 답안: {note['user_text_answer'][:40]}..."
-                        if note["user_text_answer"]
-                        else "이전 답안 기록"
-                    )
-                elif qtype == "ox":
-                    prev_ans_label = f"이전 오답: {'O' if note['user_answer'] == 0 else 'X'}"
-                else:
-                    prev_ans_label = f"이전 오답: {note['user_answer'] + 1}번"
-
-                top_c, star_c = st.columns([5.5, 1.3])
-                top_c.caption(
-                    f"[{badge}] 출처: {note['pdf_name']} ({note['source_page']}번 위치) | "
-                    f"{prev_ans_label} | 누적 오답 {note['wrong_count']}회"
-                )
-                star_label = "🌟 중요 표시됨" if is_starred else "⭐ 중요 표시"
-                if star_c.button(star_label, key=f"star_wrong_{note['note_id']}", use_container_width=True):
-                    now_starred = toggle_star_question(qid)
-                    st.toast(
-                        "중요 문제집에 저장했습니다." if now_starred else "중요 표시를 해제했습니다.",
-                        icon="⭐",
-                    )
-                    st.rerun()
-
-                st.markdown(f"**{note['question']}**")
-
-                if qtype == "essay":
-                    retry_text = st.text_area(
-                        "서술형 다시 풀기",
-                        placeholder="핵심 키워드를 포함해 다시 작성해보세요.",
-                        key=f"retry_essay_{note['note_id']}",
-                        height=100,
-                        label_visibility="collapsed",
-                    )
-                    if st.button("AI 재채점 확인", key=f"btn_retry_{note['note_id']}"):
-                        if not retry_text or not retry_text.strip():
-                            st.warning("답안을 작성한 뒤 확인해주세요.")
-                        else:
-                            with st.spinner("AI가 서술형 답안을 재채점 중입니다..."):
-                                eg_map = grade_essay_answers(
-                                    note.get("context_text", ""),
-                                    [
-                                        {
-                                            "id": qid,
-                                            "question": note["question"],
-                                            "model_answer": note.get("model_answer", ""),
-                                            "explanation": note["explanation"],
-                                            "context_text": note.get("context_text", ""),
-                                            "user_text": retry_text.strip(),
-                                        }
-                                    ],
-                                )
-                            eg = eg_map.get(
-                                qid,
-                                {"score": 0, "is_correct": False, "feedback": ""},
-                            )
-                            if eg["is_correct"]:
-                                resolve_wrong_note(note["note_id"])
-                                st.session_state.toast_msg = (
-                                    f"정답 인정({eg['score']}점)! 오답노트에서 완료 처리되었습니다."
-                                )
-                                st.rerun()
-                            else:
-                                st.error(f"보완이 필요합니다 ({eg['score']}점 / 70점 이상 통과)")
-                                st.write(f"**피드백:** {eg['feedback']}")
-                                st.write(f"**모범 답안:** {note.get('model_answer', '')}")
-                elif qtype == "ox":
-                    ox_opts = (
-                        note["options"]
-                        if len(note.get("options", [])) == 2
-                        else ["O (맞다)", "X (틀리다)"]
-                    )
-                    retry_choice = st.radio(
-                        "OX 다시 풀기",
-                        options=[0, 1],
-                        format_func=lambda i, opts=ox_opts: opts[i],
-                        index=None,
-                        key=f"retry_{note['note_id']}",
-                        horizontal=True,
-                        label_visibility="collapsed",
-                    )
-                    if st.button("정답 확인", key=f"btn_retry_{note['note_id']}"):
-                        if retry_choice == note["answer_index"]:
-                            resolve_wrong_note(note["note_id"])
-                            st.session_state.toast_msg = "정답입니다! 오답노트에서 완료 처리되었습니다."
-                            st.rerun()
-                        else:
-                            st.error("오답입니다. 해설을 다시 확인해보세요.")
-                            st.write(note["explanation"])
-                else:
-                    retry_choice = st.radio(
-                        "다시 풀기",
-                        options=range(len(note["options"])),
-                        format_func=lambda i, opts=note["options"]: f"{i + 1}. {opts[i]}",
-                        index=None,
-                        key=f"retry_{note['note_id']}",
-                        label_visibility="collapsed",
-                    )
-                    if st.button("정답 확인", key=f"btn_retry_{note['note_id']}"):
-                        if retry_choice == note["answer_index"]:
-                            resolve_wrong_note(note["note_id"])
-                            st.session_state.toast_msg = "정답입니다! 오답노트에서 완료 처리되었습니다."
-                            st.rerun()
-                        else:
-                            st.error("오답입니다. 해설을 다시 확인해보세요.")
-                            st.write(note["explanation"])
-
-# ================= TAB 4: 문제 보관함 (학습 세트 + 중요 표시 문제집 통합) =================
-with tab4:
-    archive_view = st.radio(
-        "보관함 보기 선택",
-        ["📚 학습 세트 보관함", "⭐ 중요 표시한 문제집"],
-        horizontal=True,
-        label_visibility="collapsed",
+def queue_study_generation(documents, form_key):
+    first = documents[0]
+    start, end = st.session_state.get(f"study_range_{form_key}", (1, first.page_count))
+    count = int(st.session_state[f"study_count_{form_key}"])
+    ratios = {kind:int(st.session_state[f"study_{kind}_{form_key}"])
+              for kind in ("mcq", "ox", "essay")}
+    combined = len(documents) > 1
+    st.session_state.queued_generation = dict(
+        documents=documents, start=1 if combined else start,
+        end=first.page_count if combined else end,
+        counts=allocate_counts_from_pct(count, ratios),
+        difficulty=st.session_state[f"study_level_{form_key}"] or "기본",
+        page_range=(f"자료 {len(documents)}개 전체" if combined else
+                    f"{start}~{end}{'파트' if first.unit == '파트' else 'p'}"),
+        fallback_title=(f"{first.name} 외 {len(documents)-1}개" if combined else first.name),
     )
-    st.divider()
 
-    if archive_view == "📚 학습 세트 보관함":
-        saved_sets = get_all_quiz_sets()
-        if not saved_sets:
-            st.info("아직 보관된 문제 세트가 없습니다. 문서를 업로드해 문제를 생성하면 자동으로 이곳에 보관됩니다.")
-        else:
-            solved_cnt = sum(1 for s in saved_sets if s["last_score"])
-            m1, m2 = st.columns(2)
-            m1.metric("전체 보관 세트", f"{len(saved_sets)}세트")
-            m2.metric("풀이 완료 세트", f"{solved_cnt}세트")
-            st.divider()
 
-            for item in saved_sets:
-                with st.container(border=True):
-                    top_col, act_col1, act_col2 = st.columns([5, 1.5, 1])
-                    score_badge = (
-                        f"최근 점수: **{item['last_score']}**"
-                        if item["last_score"]
-                        else "상태: **미응시**"
-                    )
-                    top_col.markdown(
-                        f"### 📄 {item['pdf_name']} (`{item['page_range']}` · {item['difficulty']})"
-                    )
-                    top_col.caption(
-                        f"문항 수: {item['question_count']}문제 | {score_badge} | 생성일: {item['created_at']}"
-                    )
-
-                    if act_col1.button(
-                        "📂 불러오기", key=f"load_set_{item['id']}", use_container_width=True
-                    ):
-                        loaded = load_quiz_set(item["id"])
-                        if loaded:
-                            clear_question_widget_states(st.session_state.questions)
-                            clear_question_widget_states(loaded["questions"])
-
-                            st.session_state.current_set_id = loaded["id"]
-                            st.session_state.current_file_name = loaded["pdf_name"]
-                            st.session_state.file_bytes = None
-                            st.session_state.current_title = (
-                                f"{loaded['pdf_name']} ({loaded['page_range']} · {loaded.get('difficulty', '기본')})"
-                            )
-                            st.session_state.context_text = loaded.get("context_text", "")
-                            st.session_state.page_text_map = parse_context_to_map(
-                                loaded.get("context_text", "")
-                            )
-                            st.session_state.summary = loaded["summary"]
-                            st.session_state.questions = loaded["questions"]
-                            st.session_state.grade_result = None
-                            st.session_state.toast_msg = (
-                                f"'{loaded['pdf_name']}' 세트를 불러왔습니다! [📘 핵심 요약] 또는 [✍️ 문제 풀기] 탭을 확인하세요."
-                            )
-                            st.rerun()
-
-                    if act_col2.button(
-                        "🗑️ 삭제", key=f"del_set_{item['id']}", use_container_width=True
-                    ):
-                        delete_quiz_set(item["id"])
-                        if st.session_state.current_set_id == item["id"]:
-                            clear_question_widget_states(st.session_state.questions)
-                            st.session_state.current_set_id = None
-                            st.session_state.current_title = ""
-                            st.session_state.current_file_name = ""
-                            st.session_state.summary = ""
-                            st.session_state.questions = []
-                            st.session_state.grade_result = None
-                        st.rerun()
-
-                    with st.expander("핵심 요약 미리보기"):
-                        st.markdown(item["summary"])
-
-    else:
-        starred_items = get_starred_questions()
-        if not starred_items:
-            st.info("중요 표시(⭐)한 문제가 없습니다. [✍️ 문제 풀기]나 [📒 오답노트]에서 다시 풀고 싶은 문제를 표시해보세요.")
-        else:
-            top_info, play_btn_col = st.columns([4.5, 1.8])
-            top_info.markdown(f"### ⭐ 중요 표시한 문제 모음 ({len(starred_items)}문항)")
-
-            if play_btn_col.button(
-                "✍️ 중요 문제 모의고사 풀기",
-                type="primary",
-                use_container_width=True,
-            ):
-                clear_question_widget_states(st.session_state.questions)
-                clear_question_widget_states(starred_items)
-
-                st.session_state.current_set_id = None
-                st.session_state.current_file_name = ""
-                st.session_state.file_bytes = None
-                st.session_state.current_title = f"⭐ 중요 표시 문제집 ({len(starred_items)}문항)"
-                st.session_state.context_text = ""
-                st.session_state.page_text_map = {}
-                st.session_state.summary = (
-                    f"### ⭐ 중요 표시 문제집 모음 학습\n"
-                    f"중요 표시해 둔 **{len(starred_items)}문제**가 로드되었습니다. 상단 **[✍️ 문제 풀기]** 탭에서 바로 풀이 및 채점할 수 있습니다."
-                )
-                st.session_state.questions = starred_items
-                st.session_state.grade_result = None
-                st.session_state.toast_msg = (
-                    f"중요 문제 {len(starred_items)}문항을 불러왔습니다! [✍️ 문제 풀기] 탭으로 이동하세요."
-                )
-                st.rerun()
-
-            with st.container(border=True):
-                exp1, exp2 = st.columns([3.5, 1.5])
-                export_mode = exp1.radio(
-                    "파일 내보내기 형식",
-                    ["시험지용 (문제만 포함)", "해설지용 (정답·모범답안·해설 포함)"],
-                    horizontal=True,
-                )
-                include_ans = export_mode.startswith("해설지용")
-                export_md = build_export_markdown("AI 학습 도우미 - 중요 문제집", starred_items, include_ans)
-                exp2.download_button(
-                    label="📥 문제집 내보내기 (.md)",
-                    data=export_md.encode("utf-8"),
-                    file_name="AI학습도우미_중요문제집.md",
-                    mime="text/markdown",
-                    use_container_width=True,
-                )
-
-            for idx, item in enumerate(starred_items, start=1):
-                qtype = item.get("question_type", "mcq")
-                badge = TYPE_BADGE.get(qtype, "객관식")
-
-                with st.container(border=True):
-                    h_col, rm_col = st.columns([5.5, 1.1])
-                    h_col.caption(
-                        f"[{badge}] 출처: {item['pdf_name']} ({item['page_range']} · {item['source_page']}p)"
-                    )
-                    h_col.markdown(f"**{idx}. {item['question']}**")
-
-                    if rm_col.button(
-                        "⭐ 해제", key=f"unstar_{item['id']}", use_container_width=True
-                    ):
-                        toggle_star_question(item["id"])
-                        st.toast("중요 표시를 해제했습니다.", icon="🗑️")
-                        st.rerun()
-
-                    if qtype == "mcq":
-                        for i, opt in enumerate(item.get("options", []), start=1):
-                            st.write(f"  {i}. {opt}")
-                    elif qtype == "ox":
-                        st.write("  O (맞다) / X (틀리다)")
-
-                    with st.expander("정답 및 해설 확인"):
-                        if qtype == "mcq":
-                            st.write(f"**정답:** {item['answer_index'] + 1}번")
-                        elif qtype == "ox":
-                            st.write(f"**정답:** {'O (맞다)' if item['answer_index'] == 0 else 'X (틀리다)'}")
-                        else:
-                            st.write(f"**모범 답안:** {item.get('model_answer', '')}")
-                        st.write(f"**해설:** {item['explanation']}")
-
-# ================= TAB 5: 부족한 개념 알아보기 =================
-with tab5:
-    existing_concepts = get_all_weak_concepts()
-
-    with st.container(border=True):
-        st.markdown("#### 🔍 부족한 · 중요 개념 자동 정리")
-        st.caption(
-            "자주 틀린 문제(오답노트)와 중요 표시한 문제를 AI가 종합 분석하여 개념별로 정리합니다."
-        )
-
-        opt_col1, opt_col2, opt_col3 = st.columns([1.4, 1.6, 2])
-        chk_wrong = opt_col1.checkbox("자주 틀린 문제 포함", value=True)
-        chk_starred = opt_col2.checkbox("중요 표시 문제 포함", value=True)
-        analyze_mode = opt_col3.radio(
-            "정리 방식",
-            ["새 개념만 추가 정리", "기존 목록 초기화 후 전체 재정리"],
-            horizontal=True,
-        )
-
-        if st.button("🧠 부족한 개념 분석 및 카드 생성", type="primary", use_container_width=True):
-            if not chk_wrong and not chk_starred:
-                st.warning("최소 한 가지 분석 대상(오답 또는 중요 표시 문제)을 선택해주세요.")
-            else:
-                targets = get_target_questions_for_concepts(
-                    include_wrong=chk_wrong, include_starred=chk_starred
-                )
-                if not targets:
-                    st.warning("분석할 오답 기록이나 중요 표시 문제가 아직 없습니다.")
+def show_generation_layout(request, job_id=None, documents=None):
+    with st.container(key="study_composer"):
+        pass
+    show_room_header("새 학습 준비 중", request["page_range"] + " | " + request["difficulty"])
+    _, pending_chat, *_ = st.tabs(STUDY_TABS, default="질문하기")
+    with pending_chat, st.container(key="study_transcript"):
+        show_study_request([item["name"] for item in request["documents"]],
+                           documents=documents or {}, job_id=job_id)
+        with st.container(key="study_reply"), st.chat_message("assistant"):
+            with st.container(key="generation_thread"):
+                if job_id:
+                    show_generation_progress(job_id)
                 else:
-                    replace_all = analyze_mode.startswith("기존 목록 초기화")
-                    existing_titles = (
-                        [] if replace_all else [c["concept_title"] for c in existing_concepts]
+                    st.html(generation_stage_html("첨부 자료를 저장하고 있어요", "학습을 시작할 준비를 하고 있어요."))
+
+
+with page_view.container(key=("generation_page" if st.query_params.get("generation") or
+                              st.session_state.queued_generation else
+                              "upload_page" if is_new_study else "room_page")):
+    pending_job_id = st.query_params.get("generation")
+    queued = st.session_state.queued_generation
+    if queued and not pending_job_id:
+        request = {**queued, "documents":[{"name":d.name} for d in queued["documents"]]}
+        show_generation_layout(request, documents={d.name:d for d in queued["documents"]})
+        try:
+            job_id = create_generation(**queued)
+        except (DatabaseError, ValueError):
+            st.error("학습을 시작하지 못했어요. 다시 시도해 주세요.")
+            st.button("다시 시도", key="retry_queued_generation")
+            st.stop()
+        st.session_state.queued_generation = None
+        st.query_params.pop("room", None)
+        st.query_params["generation"] = job_id
+        st.rerun(scope="app")
+    if pending_job_id:
+        ensure_generation(pending_job_id)
+        pending_job = get_generation(pending_job_id, metadata_only=True)
+        if pending_job:
+            show_generation_layout(pending_job["request"], job_id=pending_job_id)
+        else:
+            st.error("생성 요청을 찾지 못했어요. 새 채팅에서 다시 시작해 주세요.")
+        st.stop()
+
+
+    with st.container(key="study_composer"):
+        if is_new_study:
+            wave_letters = "".join(
+                f'<span class="u205-letter" style="--letter:{index}">{letter}</span>'
+                for index, letter in enumerate("공부할까요?")
+            )
+            composer_heading = st.empty()
+            intro_html = f"""
+                <div class="study-intro">
+                  <h1 aria-label="어떤 자료로 공부할까요?">
+                    <span class="u237-ln" aria-hidden="true"><span class="u237-in" style="--line:0">어떤 자료로</span></span>
+                    <span class="u237-ln" aria-hidden="true"><span class="u237-in" style="--line:1"><span class="u205-wave">{wave_letters}</span></span></span>
+                  </h1>
+                  <p>강의자료를 올리면 핵심 요약과 연습 문제를 만들 수 있어요.</p>
+                </div>
+            """
+            with st.container(key="study_source"):
+                with st.container(key="study_upload"):
+                    upload_header = st.empty()
+                    uploaded_files = st.file_uploader(
+                        "강의자료 업로드", type=["pdf", "hwpx"], label_visibility="collapsed",
+                        accept_multiple_files=True,
+                        key=f"study_upload_{st.session_state.upload_revision}",
+                        help="PDF 또는 HWPX 파일을 여러 개 선택할 수 있어요. 파일당 최대 200MB입니다.",
                     )
-                    with st.spinner("AI가 오답 패턴과 중요 문제를 분석해 개념별로 정리 중입니다..."):
-                        report = extract_weak_concepts(targets, existing_titles=existing_titles)
-                        added_cnt = save_weak_concepts(
-                            report.concepts, replace_existing=replace_all
-                        )
-
-                    if added_cnt > 0:
-                        st.session_state.toast_msg = (
-                            f"총 {added_cnt}개의 부족·중요 개념 카드가 정리되었습니다!"
-                        )
+                    if uploaded_files:
+                        composer_heading.html('<h1 class="study-prep-title">학습 준비</h1>')
+                        upload_header.html(f"""
+                            <div class="upload-filled u075-hd" role="status">
+                              <span class="u075-ring" aria-hidden="true"></span>
+                              <span class="u075-ht">
+                                <strong>첨부 자료</strong>
+                                <small>{len(uploaded_files)}개 업로드 완료</small>
+                              </span>
+                            </div>
+                        """)
                     else:
-                        st.session_state.toast_msg = "추가로 정리할 새로운 개념이 없습니다."
-                    st.rerun()
+                        composer_heading.html(intro_html)
+                        upload_header.html("""
+                            <div class="u432-idle" aria-hidden="true">
+                              <span class="u432-ar"></span>
+                              <strong>파일을 여기로 끌어다 놓으세요</strong>
+                              <small>PDF 또는 HWPX / 여러 개 선택 가능 / 파일당 최대 200MB</small>
+                            </div>
+                        """)
 
-    st.divider()
 
-    if not existing_concepts:
-        st.info(
-            "아직 정리된 개념 카드가 없습니다. 상단의 **[🧠 부족한 개념 분석 및 카드 생성]** 버튼을 눌러 취약 개념을 모아보세요."
-        )
-    else:
-        st.subheader(f"📌 정리된 부족 · 중요 개념 ({len(existing_concepts)}개)")
+            if uploaded_files:
+                with st.container(key="study_options"):
+                    st.html('<h2 class="study-options-title">학습 설정</h2>')
+                    documents = []
+                    for uploaded_file in uploaded_files:
+                        file_bytes = uploaded_file.getvalue()
+                        password = ""
+                        status = check_document_status(file_bytes, uploaded_file.name)
+                        if status.get("needs_password"):
+                            password = st.text_input(
+                                f"{uploaded_file.name} 비밀번호", type="password",
+                                key=f"pdf_pwd_{uploaded_file.file_id}",
+                            )
+                            if password:
+                                status = check_document_status(file_bytes, uploaded_file.name, password)
+                            if status.get("needs_password"):
+                                st.warning(
+                                    f"{uploaded_file.name}의 올바른 비밀번호를 입력하면 계속할 수 있어요."
+                                )
+                                continue
+                        if status.get("error") or not status["page_count"]:
+                            reason = status.get("error", "내용이 없는 문서입니다.")
+                            st.error(f"{uploaded_file.name}을 읽을 수 없어요. {reason}")
+                            continue
+                        documents.append(StudyDocument(
+                            uploaded_file.name, file_bytes, password,
+                            status["page_count"], status["unit_label"],
+                        ))
 
-        for concept in existing_concepts:
-            cid = concept["id"]
-            with st.container(border=True):
-                c_head, c_del = st.columns([5.2, 1.3])
-                c_head.markdown(f"### 💡 {concept['concept_title']}")
-                src_label = (
-                    f" | 출처: {concept['related_sources']}"
-                    if concept.get("related_sources")
-                    else ""
-                )
-                c_head.caption(f"분류: **{concept['source_type']}**{src_label}")
+                    if len(documents) != len(uploaded_files):
+                        st.caption("첨부 자료를 모두 읽을 수 있어야 출제를 시작할 수 있어요.")
+                        st.stop()
 
-                if c_del.button(
-                    "✅ 숙지 완료 (지우기)",
-                    key=f"del_concept_{cid}",
-                    use_container_width=True,
-                ):
-                    delete_weak_concept(cid)
-                    st.toast(f"'{concept['concept_title']}' 개념을 목록에서 지웠습니다.", icon="✅")
-                    st.rerun()
+                    combined = len(documents) > 1
+                    first = documents[0]
+                    study_name = f"{first.name} 외 {len(documents) - 1}개" if combined else first.name
+                    if combined:
+                        st.caption(f"첨부한 {len(documents)}개 자료의 전체 내용을 사용해요.")
+                    else:
+                        st.caption(f"전체 {first.page_count}{first.unit}")
 
-                st.write(concept["summary_explanation"])
+                    with st.container(key="quiz_setup"):
+                        form_key = "_".join(file.file_id for file in uploaded_files)
+                        with st.form(f"quiz_config_{form_key}", border=False, enter_to_submit=False):
+                            start_p, end_p = 1, first.page_count
+                            if not combined and first.page_count > 1:
+                                with st.container(key="quiz_range"):
+                                    start_p, end_p = st.slider(
+                                        "학습 범위", 1, first.page_count, (1, min(5, first.page_count)),
+                                        format=f"%d{first.unit}",
+                                        key=f"study_range_{form_key}",
+                                    )
+                            count_col, level_col = st.columns([1, 3])
+                            with count_col:
+                                max_q = st.number_input(
+                                    "문항 수", 1, 20, st.session_state.get("default_question_count", 5),
+                                    step=1, width=112,
+                                    key=f"study_count_{form_key}",
+                                )
+                            with level_col:
+                                difficulty = st.segmented_control(
+                                    "난이도", ["기본", "응용", "심화"],
+                                    default=st.session_state.get("default_difficulty", "기본"),
+                                    width="stretch",
+                                    key=f"study_level_{form_key}",
+                                ) or st.session_state.get("default_difficulty", "기본")
 
-                if concept.get("key_points"):
-                    st.markdown("**🎯 시험 핵심 포인트**")
-                    for pt in concept["key_points"]:
-                        st.markdown(f"- {pt}")
+                            with st.expander("문제 유형 비율", icon=":material/tune:"):
+                                with st.container(key="quiz_type_inputs"):
+                                    pct_mcq = st.slider("객관식", 0, 100, 60, step=5, format="%d%%", key=f"study_mcq_{form_key}")
+                                    pct_ox = st.slider("OX", 0, 100, 20, step=5, format="%d%%", key=f"study_ox_{form_key}")
+                                    pct_essay = st.slider("서술형", 0, 100, 20, step=5, format="%d%%", key=f"study_essay_{form_key}")
+                                st.caption("설정한 비중에 맞춰 전체 문항을 나눠요.")
 
-                if concept.get("common_mistake"):
-                    st.info(f"**⚠️ 헷갈리기 쉬운 부분 / 오답 주의:** {concept['common_mistake']}")
+                            with st.container(horizontal=True, horizontal_alignment="right"):
+                                submitted = st.form_submit_button(
+                                    "요약 및 문제 생성", type="primary", width="content",
+                                    icon=":material/arrow_forward:",
+                                    on_click=queue_study_generation, args=(documents, form_key),
+                                )
+
+    if is_new_study:
+        st.stop()
+
+    details = st.session_state.current_title.removeprefix(st.session_state.current_file_name).strip()
+    show_room_header(st.session_state.current_file_name, details.strip("()"))
+
+    @st.fragment
+    def render_room_tabs():
+        if st.session_state.requested_tab:
+            st.session_state.room_tabs = st.session_state.requested_tab
+            st.session_state.requested_tab = None
+        tab1, chat_tab, tab2, tab3, tab4, tab5 = st.tabs(STUDY_TABS, key="room_tabs", on_change="rerun")
+        starred_ids = get_starred_question_ids() if tab2.open or tab3.open else set()
+
+        # ================= TAB 1: 핵심 요약 =================
+        with tab1:
+            if tab1.open:
+                with st.container(key="summary_document"):
+                    quoted_text = render_summary(st.session_state.summary or "표시할 핵심 요약이 없습니다.", st.session_state.current_set_id)
+                    if quoted_text:
+                        request_quote(quoted_text)
+
+        with chat_tab:
+            if chat_tab.open:
+                with st.container(key="study_transcript"):
+                    show_study_request(st.session_state.current_attachments or [st.session_state.current_file_name])
+                    with st.container(key="study_reply"):
+                        with st.chat_message("assistant"):
+                            count = len(st.session_state.questions)
+                            st.markdown(f"자료 정리와 연습 문제 {count}개 생성이 완료됐어요.")
+                            st.caption("핵심 요약에서 정리한 내용을 읽거나, 여기서 자료에 대해 질문해 보세요.")
+
+                    set_id = st.session_state.current_set_id
+                    history = get_study_chat(set_id) if set_id is not None else []
+                    for index, (prompt, reply) in enumerate(history):
+                        with st.container(key=f"chat_user_{index}"), st.chat_message("user"):
+                            st.markdown(prompt)
+                        with st.chat_message("assistant"):
+                            st.markdown(reply)
+
+                    if set_id is not None:
+                        pending_turn = st.empty()
+                        quote_box = st.empty()
+                        if st.session_state.pending_quote:
+                            with quote_box.container(key="chat_quote"):
+                                quote_text, cancel_quote = st.columns([8, 1])
+                                quote_text.html('<blockquote class="chat-selected-quote">'+escape(st.session_state.pending_quote)+'</blockquote>')
+                                if cancel_quote.button("취소", key="cancel_quote", type="tertiary"):
+                                    st.session_state.pending_quote = ""
+                                    st.rerun()
+                        with st.container(key="study_chat_composer"):
+                            question = st.chat_input(
+                                "자료에 대해 질문해 보세요", key=f"study_chat_{set_id}", max_chars=1800,
+                            )
+                        if question and question.strip():
+                            question = question.strip()
+                            if st.session_state.pending_quote:
+                                quoted = st.session_state.pending_quote.replace("\n", "\n> ")
+                                question = f"> {quoted}\n\n{question}"
+                            st.session_state.pending_quote = ""
+                            quote_box.empty()
+                            with pending_turn.container():
+                                with st.container(key="chat_user_new"), st.chat_message("user"):
+                                    st.markdown(question)
+                                with st.container(key="study_followup_pending"), st.chat_message("assistant"):
+                                    followup = st.empty()
+                                    followup.html(thinking_dots())
+                                    try:
+                                        reply = answer_study_question(
+                                            question, history, st.session_state.page_text_map, st.session_state.summary,
+                                        )
+                                        save_study_chat_turn(set_id, question, reply)
+                                    except RateLimitError:
+                                        followup.error("API 잔액이나 사용 한도를 확인한 뒤 다시 질문해 주세요.")
+                                    except (APIError, DatabaseError, ValueError):
+                                        followup.error("답변을 완료하지 못했어요. 잠시 후 다시 질문해 주세요.")
+                                    else:
+                                        with followup.container():
+                                            show_flowing_reply(reply, key=f"flow_reply_{set_id}_{len(history)}")
+
+        # ================= TAB 2: 문제 풀기 =================
+        with tab2:
+            if tab2.open:
+                questions = st.session_state.questions
+                if not questions:
+                    st.info("생성되거나 불러온 문제가 없습니다.")
+                else:
+                    user_answers = st.session_state.quiz_answers
+
+                    if st.session_state.grade_result is None:
+                        idx = min(st.session_state.quiz_index, len(questions) - 1)
+                        q = questions[idx]
+                        qid = q["id"]
+                        qtype = q.get("question_type", "mcq")
+                        is_starred = qid in starred_ids
+                        unanswered = [i for i, item in enumerate(questions) if item["id"] not in user_answers]
+
+                        with st.container(key="quiz_runner"):
+                            st.html(quiz_progress(idx, len(questions), len(questions) - len(unanswered),
+                                                  sum(item["id"] in user_answers and user_answers[item["id"]] is None for item in questions)))
+                            direction = st.session_state.quiz_direction
+                            with st.container(key=f"quiz_step_{direction}_{qid}"):
+                                st.caption(TYPE_BADGE.get(qtype, "객관식"))
+                                st.subheader(q["question"])
+
+                                if qtype == "essay":
+                                    widget_key = f"q_essay_{qid}"
+                                    typed_answer = st.text_area(
+                                        "서술형 답안 작성", value=user_answers.get(qid) or "",
+                                        placeholder="핵심 개념과 근거를 포함해 답을 적어보세요.",
+                                        key=widget_key, height=135, label_visibility="collapsed",
+                                        on_change=keep_quiz_answer, args=(qid, widget_key),
+                                    )
+                                    if typed_answer and typed_answer.strip():
+                                        user_answers[qid] = typed_answer.strip()
+                                else:
+                                    options = q["options"]
+                                    if qtype == "ox" and len(options) != 2:
+                                        options = ["O (맞다)", "X (틀리다)"]
+                                    widget_key = f"q_radio_{qid}"
+                                    with st.container(key=f"quiz_choices_{qid}"):
+                                        st.radio(
+                                            "정답 선택", options=range(len(options)), index=user_answers.get(qid),
+                                            format_func=lambda i: options[i] if qtype == "ox" else f"{chr(65 + i)}. {options[i]}",
+                                            key=widget_key, label_visibility="collapsed",
+                                            on_change=keep_quiz_answer, args=(qid, widget_key),
+                                        )
+
+                                with st.container(key="quiz_actions", horizontal=True, gap="small"):
+                                    hint_key = f"hint_open_{qid}"
+                                    if st.button("힌트 닫기" if st.session_state.get(hint_key) else "힌트",
+                                                 icon=":material/lightbulb:", key=f"hint_button_{qid}", type="tertiary"):
+                                        st.session_state[hint_key] = not st.session_state.get(hint_key, False)
+                                        st.rerun()
+                                    with st.container(key=f"bookmark_{'on' if is_starred else 'off'}_{qid}"):
+                                        if st.button(
+                                            "중요 표시됨" if is_starred else "중요 표시",
+                                            icon=":material/bookmark:" if is_starred else ":material/bookmark_border:",
+                                            key=f"star_solve_{qid}", type="tertiary",
+                                        ):
+                                            now_starred = toggle_star_question(qid)
+                                            st.toast("중요 문제집에 저장했어요." if now_starred else "중요 표시를 해제했어요.")
+                                            st.rerun()
+                            if st.session_state.get(f"hint_open_{qid}"):
+                                with st.container(key="quiz_inline_hint", border=True):
+                                    st.markdown("**풀이 힌트**")
+                                    guidance = {
+                                        "mcq": "선택지의 표현보다 개념의 정의와 실제 역할을 기준으로 비교해 보세요. 서로 다른 기능을 설명하는 선택지를 먼저 제외해 보세요.",
+                                        "ox": "문장 전체가 맞는지 확인하세요. 조건을 생략했거나 항상, 반드시처럼 범위를 넓힌 표현이 있는지 살펴보세요.",
+                                        "essay": "핵심 개념을 먼저 정의하고, 작동 원리나 이유를 설명한 뒤 자료 속 예시로 근거를 덧붙여 보세요.",
+                                    }
+                                    st.write(guidance.get(qtype, guidance["mcq"]))
+                                    st.caption(f"자료 위치 {q['source_page']}에서 관련 개념을 확인할 수 있어요.")
+
+                            unanswered = [i for i, item in enumerate(questions) if item["id"] not in user_answers]
+                            back, forward = st.columns(2)
+                            back.button(
+                                "이전", icon=":material/arrow_back:", disabled=idx == 0,
+                                key=f"quiz_previous_{qid}",
+                                on_click=move_to_quiz_question, args=(max(0, idx - 1),), width="content",
+                            )
+                            with forward, st.container(horizontal=True, horizontal_alignment="right"):
+                                st.button("모르겠음", key=f"unknown_{qid}",
+                                          on_click=skip_quiz_question, args=(qid, min(idx + 1, len(questions)-1)),
+                                          help="오답노트에 저장하고 다음 문제로 넘어가요.")
+                                if idx < len(questions) - 1:
+                                    st.button(
+                                        "다음", icon=":material/arrow_forward:", type="primary",
+                                        key=f"quiz_next_{qid}",
+                                        on_click=advance_quiz_question, args=(idx + 1,),
+                                    )
+                                elif st.button("채점하기", icon=":material/check:", type="primary", key=f"quiz_grade_{qid}"):
+                                    if unanswered:
+                                        st.session_state.quiz_notice = "모든 문제에 답하거나 ‘모르겠음’을 표시해 주세요."
+                                    else:
+                                        essay_subs = [
+                                            {
+                                                "id": item["id"],
+                                                "question": item["question"],
+                                                "source_page": item.get("source_page"),
+                                                "model_answer": item.get("model_answer", ""),
+                                                "explanation": item["explanation"],
+                                                "context_text": item.get("context_text", ""),
+                                                "user_text": user_answers[item["id"]],
+                                            }
+                                            for item in questions if item.get("question_type") == "essay" and user_answers.get(item["id"]) is not None
+                                        ]
+                                        try:
+                                            essay_grades = {}
+                                            if essay_subs:
+                                                with st.spinner("서술형 답안을 AI로 채점하고 있어요..."):
+                                                    essay_grades = grade_essay_answers(st.session_state.context_text, essay_subs)
+                                            st.session_state.grade_result = grade_and_record(
+                                                st.session_state.current_set_id, questions, user_answers, essay_grades,
+                                            )
+                                        except RateLimitError:
+                                            st.error("API 잔액이나 사용 한도를 확인한 뒤 다시 채점해 주세요.")
+                                        except (APIError, DatabaseError, ValueError):
+                                            st.error("채점을 완료하지 못했어요. 잠시 후 다시 시도해 주세요.")
+                                        else:
+                                            st.rerun()
+                            if st.session_state.quiz_notice:
+                                st.error(st.session_state.quiz_notice)
+                            if qid in user_answers and user_answers[qid] is None:
+                                st.caption("모르겠음으로 표시했어요. 오답노트에서 다시 풀 수 있어요.")
+                            if idx == len(questions) - 1 and unanswered:
+                                st.caption(f"아직 답하지 않은 문항이 {len(unanswered)}개 있어요.")
+
+                    if st.session_state.grade_result:
+                        res = st.session_state.grade_result
+                        render_results(res, st.session_state.page_text_map)
+                        with st.container(key="new_quiz_action", horizontal=True, horizontal_alignment="right"):
+                            if st.button("새 문제 생성", icon=":material/refresh:", type="primary"):
+                                st.session_state.generation_document = None
+                                st.session_state.new_quiz_open = True
+
+        # ================= TAB 3: 오답노트 =================
+        with tab3:
+            if tab3.open:
+                render_wrong_notes(get_wrong_notes(st.session_state.current_set_id), starred_ids)
+
+        # ================= TAB 4: 문제 보관함 (학습 세트 + 중요 표시 문제집 통합) =================
+        with tab4:
+            if tab4.open:
+                render_archive(start_saved_practice, request_document_generation)
+
+        # ================= TAB 5: 부족한 개념 알아보기 =================
+        with tab5:
+            if tab5.open:
+                render_concepts()
+
+        if st.session_state.get("new_quiz_open"):
+            new_quiz_dialog()
+
+    render_room_tabs()

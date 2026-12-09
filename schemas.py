@@ -30,6 +30,7 @@ class QuizItem(BaseModel):
 
 
 class StudyMaterial(BaseModel):
+    title: str = Field(default="", description="자료 전체의 중심 주제를 담은 간단한 한국어 학습 제목, 8~22자, 파일명과 확장자 제외")
     summary: str = Field(description="선택한 범위의 핵심 내용 요약 (마크다운 불릿 형식)")
     quizzes: List[QuizItem] = Field(description="요청된 개수를 정확히 충족하는 생성된 문항 리스트")
 

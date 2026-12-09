@@ -1,0 +1,16 @@
+/* Lucian UX/UI Prompt #086 | MIT License (c) 2026 Seokwoooo | https://lucianlabs.dev/uxui-prompt/#086 */
+.u086 { --ux-accent:#6655bc;  --ux-surface-2:light-dark(#f4f3f8,#282631);  --ux-ease:cubic-bezier(.2,.8,.2,1); color:inherit; width:100%; font-family:inherit; }
+.u086-body { min-width:0; font-size:16px; line-height:1.75; color:inherit; }
+.u086-body p { margin:0 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.u086-body h3 { font-size:18px; font-weight:600; margin:16px 0 8px; }
+.u086-body b { font-weight:600; }
+.u086-w { animation:u086-w .45s var(--ux-ease) backwards; }
+@keyframes u086-w { from { opacity:0; filter:blur(3px); } }
+.u086-caret { display:inline-block; width:8px; height:15px; margin-left:2px; border-radius:2px; vertical-align:-2px; background:var(--ux-accent); animation:u086-c 1s steps(1) infinite; }
+@keyframes u086-c {50% {opacity:0;} }
+.u086-ctl { margin-top:8px; padding:6px 12px; border:1px solid color-mix(in srgb,currentColor 15%,transparent); border-radius:8px; background:transparent; color:inherit; font-family:inherit; font-size:12px; cursor:pointer; transition:transform .3s cubic-bezier(.34,1.45,.64,1); }
+.u086-ctl:active {transform:scale(.94);}
+.u086-ctl:focus-visible {outline:2px solid var(--ux-accent);outline-offset:2px;}
+@media(prefers-reduced-motion:reduce) {.u086-w,.u086-caret {animation:none;} }
+
+.u086-ctl[hidden]{display:none}
