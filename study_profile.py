@@ -1,4 +1,5 @@
 import re
+import uuid
 from pathlib import Path
 
 import streamlit as st
@@ -11,6 +12,52 @@ _avatar_editor = st.components.v2.component(
     css=(_ASSETS / "avatar_crop.css").read_text(encoding="utf-8"),
     js=(_ASSETS / "avatar_crop.js").read_text(encoding="utf-8"),
 )
+
+
+_profile_store = st.components.v2.component(
+    "study_browser_profile",
+    html='<span hidden></span>',
+    js=(_ASSETS / "profile_store.js").read_text(encoding="utf-8"),
+)
+_PROFILE_FIELDS = ("profile_name", "profile_avatar", "default_question_count", "default_difficulty")
+
+
+def persist_profile():
+    st.session_state.profile_write = {
+        "id": uuid.uuid4().hex,
+        "values": {key: st.session_state.get(key) for key in _PROFILE_FIELDS},
+    }
+
+
+def restore_profile():
+    pending = st.session_state.get("profile_write")
+    result = _profile_store(key="profile_browser_store", data={"write":pending},
+                            on_profile_change=lambda: None).get("profile")
+    if not isinstance(result, dict):
+        return
+    if result.get("error"):
+        if pending:
+            st.warning("프로필을 저장하지 못했어요. 브라우저의 사이트 저장 설정을 확인해 주세요.")
+        return
+    if pending and result.get("saved") == pending["id"]:
+        st.session_state.pop("profile_write", None)
+    if st.session_state.get("profile_restored") or pending:
+        return
+    values = result.get("values", {})
+    if not isinstance(values, dict):
+        return
+    name = values.get("profile_name")
+    avatar = values.get("profile_avatar")
+    if isinstance(name, str):
+        st.session_state.profile_name = name.strip()[:30] or "내 프로필"
+    if isinstance(avatar, str) and len(avatar) <= 160_000 and re.fullmatch(r"iVBORw0KGgo[A-Za-z0-9+/]*={0,2}", avatar):
+        st.session_state.profile_avatar = avatar
+    count = values.get("default_question_count")
+    if type(count) is int and 1 <= count <= 20:
+        st.session_state.default_question_count = count
+    if values.get("default_difficulty") in ("기본", "응용", "심화"):
+        st.session_state.default_difficulty = values["default_difficulty"]
+    st.session_state.profile_restored = True
 
 
 @st.dialog("프로필 편집", width="small")
@@ -38,6 +85,7 @@ def edit_profile() -> None:
                 return
             st.session_state.profile_avatar = encoded
         st.session_state.profile_name = saved["name"].strip()[:30] or "내 프로필"
+        persist_profile()
         st.rerun()
 
 
@@ -54,6 +102,7 @@ def edit_study_defaults() -> None:
         ) or default
         if st.form_submit_button("설정 저장", type="primary", width="stretch"):
             st.session_state.update(default_question_count=count, default_difficulty=difficulty)
+            persist_profile()
             st.rerun()
 
 
@@ -67,6 +116,7 @@ def show_study_help() -> None:
 
 
 def render_profile() -> None:
+    restore_profile()
     name = st.session_state.get("profile_name", "내 프로필")
     avatar = st.session_state.get("profile_avatar")
     with st.container(key="study_profile"):
