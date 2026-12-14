@@ -10,7 +10,7 @@ from study_loading import skeleton_html
 from study_delete import delete_confirmation
 from study_generation import create_generation, get_generation, ensure_generation
 
-st.set_page_config(page_title="AI 학습 도우미", layout="wide", initial_sidebar_state="auto")
+st.set_page_config(page_title="Study Loop", layout="wide", initial_sidebar_state="auto")
 st.html(Path(__file__).with_name("study_workspace.css"))
 st.html(Path(__file__).with_name("study_loading.css"))
 
